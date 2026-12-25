@@ -201,8 +201,10 @@ final class TranscriptionHarness {
 
   /// Polls until `condition` holds. The coordinator hops between the main actor
   /// and the service actor, so yielding a fixed number of times is not enough.
+  /// The ceiling is generous because resume's `.utility` sweep is starved by the
+  /// AEC tests on a loaded CI runner; a met condition returns at once.
   func wait(
-    upTo timeout: TimeInterval = 5,
+    upTo timeout: TimeInterval = 30,
     for condition: @MainActor () async -> Bool
   ) async {
     let deadline = Date().addingTimeInterval(timeout)
