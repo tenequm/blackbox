@@ -49,7 +49,7 @@ jobs:
           problems=""
           fail() { problems="${problems}- $1"$'\n'; }
 
-          if ! printenv PR_TITLE | grep -qE '^(feat|fix|perf|revert|refactor|docs|chore|ci|build|test)(\([a-zA-Z0-9._/-]+\))?!?: .+'; then
+          if ! grep -qE '^(feat|fix|perf|revert|refactor|docs|chore|ci|build|test)(\([a-zA-Z0-9._/-]+\))?!?: .+' <<< "$PR_TITLE"; then
             fail "The PR title must be a conventional commit (\`type(scope): description\`). It becomes the squash-commit subject and the changelog headline."
           fi
 
@@ -57,8 +57,8 @@ jobs:
           # is read by release-please's commit parser as `type(scope` with an
           # unterminated paren. It does not error - the commit is dropped and the
           # release is skipped with nothing red anywhere (googleapis/release-please#2564).
-          if printenv PR_BODY | grep -nE '^[^[:space:]]+\(' | grep -v ')' | head -1 | grep -q .; then
-            line=$(printenv PR_BODY | grep -nE '^[^[:space:]]+\(' | grep -v ')' | head -1)
+          line=$(printenv PR_BODY | grep -nE '^[^[:space:]]+\(' | grep -v ')' | head -1 || true)
+          if [ -n "$line" ]; then
             fail "Line \`${line}\` starts with \`word(\` and does not close the paren on the same line. release-please's parser reads that as \`type(scope\` and SILENTLY DROPS the whole commit, skipping the release with CI green. Reflow the line, or move the \`(\` off the start."
           fi
 
@@ -67,7 +67,7 @@ jobs:
           section=$(printenv PR_BODY | awk '/^## Release notes/{f=1; next} f && /^## /{exit} f{print}')
           filled=$(printf '%s' "$section" | perl -0777 -pe 's/<!--.*?-->//gs' | tr -d '[:space:]')
 
-          if printenv PR_TITLE | grep -qE '^(feat|fix|perf|revert)' && [ -z "$filled" ]; then
+          if grep -qE '^(feat|fix|perf|revert)' <<< "$PR_TITLE" && [ -z "$filled" ]; then
             fail "feat/fix/perf/revert PRs need a non-empty \`## Release notes\` section - it becomes the changelog entry."
           fi
 
@@ -75,11 +75,11 @@ jobs:
           # cannot strip HTML comments (Tera has no multi-line regex), so one
           # inside the section would ship verbatim. Checked on every PR type -
           # chore/docs bodies reach the changelog too.
-          if printf '%s\n' "$section" | grep -q '<!--'; then
+          if grep -q '<!--' <<< "$section"; then
             fail "The \`## Release notes\` section contains an HTML comment - the changelog template cannot strip it, so it would ship verbatim. Move it above the header."
           fi
 
-          if printenv PR_BODY | grep -q '^## Release notes'; then
+          if grep -q '^## Release notes' <<< "$PR_BODY"; then
             after=$(printenv PR_BODY | awk '/^## Release notes/{f=1; next} f && /^## /{print; exit}')
             if [ -n "$after" ]; then
               fail "The \`## Release notes\` section must be the LAST section of the PR body (\"$after\" follows it)."
@@ -88,11 +88,11 @@ jobs:
             # after a lone `[release-note]` line is exempt, since lead paragraphs
             # plus an Upgrading block are legitimately longer.
             entry=$(printenv PR_BODY | awk '/^## Release notes/{f=1; next} f && /^## /{exit} f{print}' | awk '/^\[release-note\]$/{exit} {print}')
-            if printf '%s\n' "$entry" | grep -qE '^[[:space:]]*([-*+]|[0-9]+\.)[[:space:]]'; then
+            if grep -qE '^[[:space:]]*([-*+]|[0-9]+\.)[[:space:]]' <<< "$entry"; then
               fail "The \`## Release notes\` section must be one paragraph, not a list. State what changed for the user in prose; reviewer detail belongs in the sections above."
             fi
             # sed strips leading/trailing blank lines so only interior ones fail.
-            if printf '%s\n' "$entry" | sed -e '/./,$!d' -e ':a' -e '/^\n*$/{$d;N;ba' -e '}' | grep -qE '^[[:space:]]*$'; then
+            if grep -qE '^[[:space:]]*$' < <(printf '%s\n' "$entry" | sed -e '/./,$!d' -e ':a' -e '/^\n*$/{$d;N;ba' -e '}'); then
               fail "The \`## Release notes\` section must be a single paragraph - remove the blank line inside it."
             fi
             chars=$(printf '%s' "$entry" | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//' | wc -c | tr -d ' ')
