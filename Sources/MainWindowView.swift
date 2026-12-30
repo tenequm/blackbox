@@ -123,23 +123,7 @@ struct RecordingsView: View {
     } message: {
       Text("They move to the Trash, and any transcription still running for them is cancelled.")
     }
-    .alert(
-      "Transcribe Again?",
-      isPresented: Binding(
-        get: { pendingRetranscribe != nil },
-        set: { if !$0 { pendingRetranscribe = nil } }
-      )
-    ) {
-      Button("Transcribe Again") {
-        if let url = pendingRetranscribe { transcription.transcribe(recordingDirectory: url) }
-        pendingRetranscribe = nil
-      }
-      Button("Cancel", role: .cancel) { pendingRetranscribe = nil }
-    } message: {
-      Text(
-        "This replaces the current transcript and uploads the audio to Soniox again, which is billed."
-      )
-    }
+    .retranscribeAlert(for: $pendingRetranscribe)
   }
 
   /// One recording goes straight to the Trash, like anywhere else on the Mac.
@@ -687,7 +671,7 @@ struct RecordingDetailView: View {
 
   // UI
   @State private var showDeleteConfirmation = false
-  @State private var showRetranscribeConfirmation = false
+  @State private var pendingRetranscribe: URL?
   @State private var isProcessingAEC = false
   /// Set when the user scrolls the transcript themselves, so following the
   /// playhead never yanks the view out from under them. Cleared by the
@@ -874,12 +858,12 @@ struct RecordingDetailView: View {
           // garbled, in the wrong language, or from the wrong model could only
           // be replaced by deleting the sidecar in Finder.
           Button {
-            showRetranscribeConfirmation = true
+            pendingRetranscribe = recording.url
           } label: {
             Image(systemName: "arrow.clockwise")
           }
           .accessibilityLabel("Transcribe Again")
-          .help("Transcribe again - replaces the current transcript")
+          .help("Transcribe again - only the new part, or everything")
           .disabled(transcriptionStatus.isActive)
         }
 
@@ -928,14 +912,7 @@ struct RecordingDetailView: View {
         title: Text(error.title), message: Text(error.message),
         dismissButton: .default(Text("OK")))
     }
-    .alert("Transcribe Again?", isPresented: $showRetranscribeConfirmation) {
-      Button("Transcribe Again") { startTranscription() }
-      Button("Cancel", role: .cancel) {}
-    } message: {
-      Text(
-        "This replaces the current transcript and uploads the audio to Soniox again, which is billed."
-      )
-    }
+    .retranscribeAlert(for: $pendingRetranscribe)
     .alert("Delete Recording?", isPresented: $showDeleteConfirmation) {
       Button("Delete", role: .destructive, action: onDelete)
       Button("Cancel", role: .cancel) {}
@@ -1571,6 +1548,48 @@ struct RecordingDetailView: View {
 
   // MARK: - Formatting
 
+}
+
+// MARK: - Transcribe Again
+
+private struct RetranscribeAlert: ViewModifier {
+  @Environment(TranscriptionCoordinator.self) private var transcription
+  @Binding var url: URL?
+  @State private var newSeconds: Double = 0
+  @State private var isPresented = false
+
+  func body(content: Content) -> some View {
+    content
+      .task(id: url) {
+        guard let url else { return }
+        let seconds = await transcription.untranscribedSeconds(in: url)
+        guard !Task.isCancelled else { return }
+        newSeconds = seconds
+        isPresented = true
+      }
+      .onChange(of: isPresented) { _, shown in if !shown { url = nil } }
+      .alert("Transcribe Again?", isPresented: $isPresented, presenting: url) { url in
+        if newSeconds > 0 {
+          Button("Transcribe New Part") {
+            transcription.transcribe(recordingDirectory: url, newPartOnly: true)
+          }
+        }
+        Button("Transcribe All") { transcription.transcribe(recordingDirectory: url) }
+        Button("Cancel", role: .cancel) {}
+      } message: { _ in
+        Text(
+          newSeconds > 0
+            ? "\(formatHMS(newSeconds)) of audio is not in the transcript yet. The new part is added to it. Transcribing all replaces it and is billed for the whole recording."
+            : "This replaces the current transcript and uploads the audio to Soniox again, which is billed."
+        )
+      }
+  }
+}
+
+extension View {
+  fileprivate func retranscribeAlert(for url: Binding<URL?>) -> some View {
+    modifier(RetranscribeAlert(url: url))
+  }
 }
 
 // MARK: - Transcript Segment View

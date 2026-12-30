@@ -16,6 +16,7 @@ Sources/
   MicActivity.swift                        - Mic energy and echo gates on the recorded two-track timeline
   TranscriptionService.swift               - Soniox stage-level client, transcript.json and transcript.txt, compact tokens.json and segment projection
   TranscriptionCoordinator.swift           - App-level transcription: auto-trigger, one independent job per recording, resumable job sidecar, after-transcript hook
+  TranscriptExtension.swift                - Extends a transcript with audio recorded after it was made: resume point, speaker mapping, token merge
   BlackboxTestMode.swift                   - Test mode flags (--ui-test-mode), IPC types for smoke tests
   BlackboxTestController.swift             - File-based IPC controller for smoke test automation
   MainWindowView.swift                     - Main window: Recordings tab (NavigationSplitView list + detail) and Settings tab
@@ -38,6 +39,7 @@ Tests/
   RecordingPipelineIntegrationTests.swift  - RecordingPipeline file output, gap fill, tail padding tests
   AudioRecorderRaceTests.swift             - Start/stop race tests (one reaches live SCK, gated on the permission being granted)
   TranscriptionCoordinatorTests.swift      - Trigger decision, queueing, retry/failure, cancel, launch resume, attribution, provider-label restoration and hook ordering (fake Soniox client)
+  TranscriptExtensionTests.swift           - New-part merge, speaker mapping and the coordinator path around them
   MicActivityTests.swift                   - Synthetic audio layouts, mic and echo gates, reversible token projection and sidecar decoding
   SonioxContractTests.swift                - Real client against a loopback HTTP stub speaking Soniox's documented wire format
   HardwareSmokeTests.swift                 - End-to-end smoke test via real app bundle (hardware-gated)
