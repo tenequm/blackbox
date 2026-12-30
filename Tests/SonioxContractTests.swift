@@ -394,7 +394,7 @@ struct SonioxContractTests {
     let audio = try Data(contentsOf: audioURL)
 
     let service = TranscriptionService(apiKey: "k", baseURL: server.baseURL)
-    let fileId = try await service.upload(fileURL: audioURL) { _ in }
+    let fileId = try await service.upload(fileURL: audioURL, startingAt: 0) { _ in }
     #expect(fileId == "file-1")
 
     let request = try #require(server.requests(path: "/v1/files").first)
@@ -403,6 +403,26 @@ struct SonioxContractTests {
     // has to be the file, byte for byte.
     #expect(request.body.count > audio.count)
     #expect(request.body.range(of: audio) != nil)
+  }
+
+  @Test("an upload that starts partway sends only the audio after that point")
+  func uploadSendsOnlyTheTail() async throws {
+    let server = try StubHTTPServer { _ in .json(200, ["id": "file-1"]) }
+    let audioURL = try makeAudioFile()
+    defer { try? FileManager.default.removeItem(at: audioURL) }
+
+    let service = TranscriptionService(apiKey: "k", baseURL: server.baseURL)
+    _ = try await service.upload(fileURL: audioURL, startingAt: 4) { _ in }
+
+    let body = try #require(server.requests(path: "/v1/files").first).body
+    let start = try #require(body.range(of: Data("\r\n\r\n".utf8))).upperBound
+    let end = try #require(body.range(of: Data("\r\n--".utf8), options: .backwards)).lowerBound
+    let sent = FileManager.default.temporaryDirectory
+      .appendingPathComponent("blackbox-contract-\(UUID().uuidString).m4a")
+    defer { try? FileManager.default.removeItem(at: sent) }
+    try body[start..<end].write(to: sent)
+    let seconds = try #require(await TranscriptionCoordinator.assetDurationSeconds(of: sent))
+    #expect(abs(seconds - 2) < 0.1)
   }
 
   @Test("a completed transcript decodes into speaker-grouped segments")

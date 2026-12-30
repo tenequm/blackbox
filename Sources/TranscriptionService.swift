@@ -192,11 +192,15 @@ extension SpeakerAttribution {
 }
 
 nonisolated struct TranscriptTokens: Codable, Sendable {
-  private enum CodingKeys: String, CodingKey { case tokens, createdAt, sourceAudio, attribution }
+  private enum CodingKeys: String, CodingKey {
+    case tokens, createdAt, sourceAudio, coveredSeconds, attribution
+  }
   private(set) var hasAttributionRecord = false
   let tokens: [TranscriptToken]
   let createdAt: Date
   var sourceAudio: String?
+  /// Length of the audio when it was uploaded. A live recording keeps growing past it.
+  var coveredSeconds: Double?
   var attribution: SpeakerAttribution?
 
   init(tokens: [TranscriptToken], createdAt: Date) {
@@ -209,6 +213,7 @@ nonisolated struct TranscriptTokens: Codable, Sendable {
     tokens = try container.decode([TranscriptToken].self, forKey: .tokens)
     createdAt = try container.decode(Date.self, forKey: .createdAt)
     sourceAudio = try container.decodeIfPresent(String.self, forKey: .sourceAudio)
+    coveredSeconds = try? container.decodeIfPresent(Double.self, forKey: .coveredSeconds)
     hasAttributionRecord = container.contains(.attribution)
     attribution = try? container.decode(SpeakerAttribution.self, forKey: .attribution)
   }
@@ -636,9 +641,9 @@ nonisolated enum TranscriptionError: Error, LocalizedError, Sendable {
 /// are decoded on the main thread.
 nonisolated protocol TranscriptionServicing: Sendable {
   /// Mixes multi-track audio into a single file when needed, uploads it, and
-  /// returns the remote file id.
+  /// returns the remote file id. Audio before `startSeconds` is not sent.
   @concurrent func upload(
-    fileURL: URL,
+    fileURL: URL, startingAt startSeconds: Double,
     onProgress: @escaping @Sendable (TranscriptionUploadPhase) -> Void
   ) async throws -> String
   @concurrent func createTranscription(fileId: String, reference: String) async throws -> String
@@ -805,18 +810,21 @@ nonisolated final class TranscriptionService: TranscriptionServicing {
   /// and no way to tell work from a stall.
   @concurrent
   func upload(
-    fileURL: URL,
+    fileURL: URL, startingAt startSeconds: Double,
     onProgress: @escaping @Sendable (TranscriptionUploadPhase) -> Void
   ) async throws -> String {
     let asset = AVURLAsset(url: fileURL)
     let tracks = try await asset.loadTracks(withMediaType: .audio)
 
-    guard tracks.count >= 2 else { return try await uploadFile(fileURL, onProgress: onProgress) }
+    guard tracks.count >= 2 || startSeconds > 0 else {
+      return try await uploadFile(fileURL, onProgress: onProgress)
+    }
 
     Log.info(
       Log.transcription, "transcription",
-      "dual-track file detected (\(tracks.count) tracks), mixing before transcription")
-    let mixedURL = try await Self.mix(asset: asset, tracks: tracks, onProgress: onProgress)
+      "mixing \(tracks.count) track(s) from \(Int(startSeconds))s before transcription")
+    let mixedURL = try await Self.mix(
+      asset: asset, tracks: tracks, startingAt: startSeconds, onProgress: onProgress)
     defer { try? FileManager.default.removeItem(at: mixedURL) }
     return try await uploadFile(mixedURL, onProgress: onProgress)
   }
@@ -829,6 +837,7 @@ nonisolated final class TranscriptionService: TranscriptionServicing {
   static func mix(
     asset: AVAsset,
     tracks: [AVAssetTrack],
+    startingAt startSeconds: Double = 0,
     onProgress: (@Sendable (TranscriptionUploadPhase) -> Void)? = nil
   ) async throws -> URL {
     let composition = AVMutableComposition()
@@ -844,7 +853,8 @@ nonisolated final class TranscriptionService: TranscriptionServicing {
           withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
       else { continue }
       try compositionTrack.insertTimeRange(
-        CMTimeRange(start: .zero, duration: duration),
+        CMTimeRange(
+          start: CMTime(seconds: startSeconds, preferredTimescale: 48_000), end: duration),
         of: sourceTrack,
         at: .zero
       )

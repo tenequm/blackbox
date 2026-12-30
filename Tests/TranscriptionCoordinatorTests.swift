@@ -20,7 +20,9 @@ actor FakeTranscriptionService: TranscriptionServicing {
   /// Consumed one per `awaitCompletion` call, so a test can fail then succeed.
   private var completionErrors: [Error] = []
   private var holdsCompletion = false
-  private let document = TranscriptDocument(
+  private(set) var uploadStarts: [Double] = []
+  func setDocument(_ value: TranscriptDocument) { document = value }
+  private var document = TranscriptDocument(
     tokens: [TranscriptToken(text: "hello", startMs: 0, endMs: 500, speaker: 1)],
     language: "en", createdAt: Date(timeIntervalSince1970: 1_700_000_000)
   )
@@ -55,11 +57,12 @@ actor FakeTranscriptionService: TranscriptionServicing {
   func emitProgress(_ phase: TranscriptionUploadPhase) { progressHandler?(phase) }
 
   func upload(
-    fileURL: URL,
+    fileURL: URL, startingAt startSeconds: Double,
     onProgress: @escaping @Sendable (TranscriptionUploadPhase) -> Void
   ) async throws -> String {
     progressHandler = onProgress
     uploadCount += 1
+    uploadStarts.append(startSeconds)
     if let uploadError { throw uploadError }
     uploadsInFlight += 1
     maxConcurrentUploads = max(maxConcurrentUploads, uploadsInFlight)

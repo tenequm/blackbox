@@ -21,13 +21,18 @@ nonisolated struct TranscriptionJob: Codable, Sendable {
   /// artifacts could not be deleted yet. Resume retries the delete and never
   /// re-runs the job.
   var awaitingRemoteDelete: Bool = false
+  /// Asked to extend the existing transcript rather than replace it.
+  var newPartOnly: Bool = false
+  /// Where the uploaded audio starts in the recording. Nil when all of it was sent.
+  var startSeconds: Double?
+  var coveredSeconds: Double?
 
   static let fileName = "transcription-job.json"
 
   init(
     fileId: String? = nil, transcriptionId: String? = nil, attempts: Int = 0,
     isAutomatic: Bool = false, lastError: String? = nil, awaitingRemoteDelete: Bool = false,
-    sourceAudio: String? = nil
+    sourceAudio: String? = nil, newPartOnly: Bool = false
   ) {
     self.sourceAudio = sourceAudio
     self.fileId = fileId
@@ -36,6 +41,7 @@ nonisolated struct TranscriptionJob: Codable, Sendable {
     self.isAutomatic = isAutomatic
     self.lastError = lastError
     self.awaitingRemoteDelete = awaitingRemoteDelete
+    self.newPartOnly = newPartOnly
   }
 
   /// Written by hand because the synthesized one does *not* fall back to a
@@ -54,6 +60,9 @@ nonisolated struct TranscriptionJob: Codable, Sendable {
     lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
     awaitingRemoteDelete =
       try container.decodeIfPresent(Bool.self, forKey: .awaitingRemoteDelete) ?? false
+    newPartOnly = try container.decodeIfPresent(Bool.self, forKey: .newPartOnly) ?? false
+    startSeconds = try container.decodeIfPresent(Double.self, forKey: .startSeconds)
+    coveredSeconds = try container.decodeIfPresent(Double.self, forKey: .coveredSeconds)
   }
 
   static func url(for recordingDirectory: URL) -> URL {
@@ -281,6 +290,7 @@ final class TranscriptionCoordinator {
   /// `@ObservationIgnored` because nothing observes it, and a dictionary of
   /// tasks would otherwise fire a SwiftUI invalidation per job start.
   @ObservationIgnored private var jobs: [String: Task<Void, Never>] = [:]
+  @ObservationIgnored private var followUps: Set<String> = []
 
   /// Set when the app is terminating. New work still writes its sidecar and
   /// shows as queued, so `resumePendingJobs()` picks it up next launch - but
@@ -449,6 +459,14 @@ final class TranscriptionCoordinator {
     resumePendingJobs(sweepScratchFiles: false)
   }
 
+  /// Seconds recorded since the transcript was made, or 0 when it cannot be extended.
+  func untranscribedSeconds(in recordingDirectory: URL) async -> Double {
+    guard let audioURL = RecordingStore.audioURL(in: recordingDirectory),
+      let base = await TranscriptExtension.loadBase(in: recordingDirectory)
+    else { return 0 }
+    return base.newSeconds(in: await dependencies.durationSeconds(audioURL))
+  }
+
   // MARK: - Triggers
 
   /// Auto-trigger for a finished recording. `audioFileURL` is what
@@ -482,7 +500,9 @@ final class TranscriptionCoordinator {
       )
       return
     }
-    enqueue(recordingDirectory, isAutomatic: true)
+    // A job started during the call covers only the audio that existed then.
+    if jobs[recordingDirectory.path] != nil { followUps.insert(recordingDirectory.path) }
+    enqueue(recordingDirectory, isAutomatic: true, newPartOnly: true)
   }
 
   /// Manual trigger from the recording detail view, including retry after a
@@ -491,7 +511,10 @@ final class TranscriptionCoordinator {
   /// conditional on `lastError` - the offline give-up path leaves a job with
   /// spent attempts and no recorded error, and a Retry there must not go
   /// terminal on the first hiccup.
-  func transcribe(recordingDirectory: URL) {
+  ///
+  /// `newPartOnly` sends just the audio recorded since the last transcript. It
+  /// falls back to the whole file when there is no transcript to extend.
+  func transcribe(recordingDirectory: URL, newPartOnly: Bool = false) {
     guard apiKey() != nil else { return }
     // The reset below dispatches remote DELETEs and clears the sidecar's ids,
     // and `enqueue`'s in-flight guard is downstream of it - so a request for a
@@ -528,9 +551,10 @@ final class TranscriptionCoordinator {
         job.lastError = nil
         job.attempts = 0
       }
+      job.newPartOnly = newPartOnly
       job.save(for: recordingDirectory)
     }
-    enqueue(recordingDirectory, isAutomatic: false)
+    enqueue(recordingDirectory, isAutomatic: false, newPartOnly: newPartOnly)
   }
 
   /// Discards a recording's job using a record captured *before* the directory
@@ -623,14 +647,15 @@ final class TranscriptionCoordinator {
         }
         Log.info(
           Log.transcription, "transcription", "resuming interrupted transcription for \(name)")
-        self.enqueue(recordingDirectory, isAutomatic: job.isAutomatic)
+        self.enqueue(
+          recordingDirectory, isAutomatic: job.isAutomatic, newPartOnly: job.newPartOnly)
       }
     }
   }
 
   // MARK: - Queue
 
-  private func enqueue(_ recordingDirectory: URL, isAutomatic: Bool) {
+  private func enqueue(_ recordingDirectory: URL, isAutomatic: Bool, newPartOnly: Bool) {
     let key = recordingDirectory.path
     // Ahead of the in-flight guard on purpose: an explicit request has to
     // outrank the automatic flag even when an automatic job for the same
@@ -643,8 +668,11 @@ final class TranscriptionCoordinator {
       existing.save(for: recordingDirectory)
     }
     guard jobs[key] == nil else { return }
-    if TranscriptionJob.load(for: recordingDirectory) == nil {
-      TranscriptionJob(isAutomatic: isAutomatic).save(for: recordingDirectory)
+    let existing = TranscriptionJob.load(for: recordingDirectory)
+    if let existing, existing.awaitingRemoteDelete { discardRemote(job: existing) }
+    if existing?.awaitingRemoteDelete ?? true {
+      TranscriptionJob(isAutomatic: isAutomatic, newPartOnly: newPartOnly)
+        .save(for: recordingDirectory)
     }
     statuses[key] = .queued
     // The sidecar is written either way, so a recording reported during quit is
@@ -664,7 +692,12 @@ final class TranscriptionCoordinator {
     // Clearing from the task body would put a suspension between "status is
     // terminal" and "slot is free", and retry-after-error would intermittently
     // hit the still-occupied guard.
-    defer { jobs[key] = nil }
+    defer {
+      jobs[key] = nil
+      if followUps.remove(key) != nil, statuses[key] == .completed {
+        enqueue(recordingDirectory, isAutomatic: true, newPartOnly: true)
+      }
+    }
 
     guard let apiKey = apiKey() else {
       finish(key: key, status: .error("No Soniox API key configured"))
@@ -763,7 +796,25 @@ final class TranscriptionCoordinator {
             return
           }
           statuses[key] = .mixing(fraction: 0)
-          job.fileId = try await service.upload(fileURL: audioURL) { [weak self] phase in
+          // Read before the upload: a live file only grows, so this never claims too much.
+          job.coveredSeconds = await dependencies.durationSeconds(audioURL)
+          job.startSeconds = nil
+          if job.newPartOnly, let base = await TranscriptExtension.loadBase(in: recordingDirectory)
+          {
+            guard let duration = job.coveredSeconds else {
+              fail(&job, in: recordingDirectory, message: "Could not read the recording's length")
+              return
+            }
+            guard base.newSeconds(in: duration) > 0 else {
+              Log.info(Log.transcription, "transcription", "nothing new to transcribe in \(name)")
+              drop(job: job, in: recordingDirectory)
+              return
+            }
+            job.startSeconds = base.resumeSeconds
+          }
+          job.fileId = try await service.upload(
+            fileURL: audioURL, startingAt: job.startSeconds ?? 0
+          ) { [weak self] phase in
             Task { @MainActor [weak self] in
               self?.recordUploadProgress(phase, for: key)
             }
@@ -795,7 +846,12 @@ final class TranscriptionCoordinator {
         statuses[key] = .transcribing
         try await service.awaitCompletion(transcriptionId: transcriptionId)
         var document = try await service.fetchTranscript(transcriptionId: transcriptionId)
+        if let startSeconds = job.startSeconds {
+          document = try await TranscriptExtension.extend(
+            in: recordingDirectory, with: document, from: startSeconds)
+        }
         document.fetchedTokens?.sourceAudio = job.sourceAudio
+        document.fetchedTokens?.coveredSeconds = job.coveredSeconds
         let tokenData = await TranscriptTokens.encodeForPaidSave(
           document.fetchedTokens, in: recordingDirectory)
         do {
